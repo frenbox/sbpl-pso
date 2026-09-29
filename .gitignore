@@ -8,6 +8,7 @@ afterglow_sbpl_plots_v2/
 afterglow_photometry/
 afterglow_sbpl_plots_parquet/
 afterglow_example_Jim/
+afterglow_sbpl_plots_parquet_new/
 
 # Python
 __pycache__/
