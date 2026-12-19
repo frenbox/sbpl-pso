@@ -82,13 +82,19 @@ inline float sbpl_model(SbplParams s, float t, float log10_nu)
         return NAN;
     }
     float log_ratio = log(ratio);
-    float inner = 0.5f * (1.0f + exp(log_ratio * s.inv_d));   // 0.5 * (1 + ratio^(1/D))
-    if (!isfinite(inner) || inner <= 0.0f) {
+    // log_inner = ln(0.5 * (1 + ratio^(1/D))), as a log-sum-exp: ratio^(1/D)
+    // itself overflows fp32 for any reasonably sharp break (once
+    // ln(ratio)/D > 88), while the model stays finite. Same form as
+    // `ln_half_one_plus_exp` in src/lib.rs; log(1 + y) stands in for log1p,
+    // which loses nothing that matters at fp32 here.
+    float x = log_ratio * s.inv_d;
+    float log_inner = -0.6931472f + max(x, 0.0f) + log(1.0f + exp(-fabs(x)));
+    if (!isfinite(log_inner)) {
         return NAN;
     }
     // 10^loga * (nu/1e15)^beta * ratio^alpha1 * inner^((alpha2-alpha1)*D)
     float amplitude = exp10(s.loga + s.beta * log10_nu);
-    float result = amplitude * exp(log_ratio * s.alpha1) * exp(s.k * log(inner));
+    float result = amplitude * exp(log_ratio * s.alpha1) * exp(s.k * log_inner);
     return isfinite(result) ? result : NAN;
 }
 

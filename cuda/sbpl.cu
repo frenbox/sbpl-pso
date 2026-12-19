@@ -67,7 +67,8 @@ __device__ inline SbplParams make_params(const double* p)
 // share a single log(ratio), and the amplitude folds 10^loga and nu^beta into
 // one exp10. That is six transcendentals per point instead of nine, which
 // matters because fp64 transcendentals are the whole cost of this kernel.
-// The expression is algebraically identical; only the last ulp differs.
+// The expression is algebraically identical; only the last ulp differs. The
+// break term is a log-sum-exp, so it does not overflow for sharp breaks.
 __device__ inline double sbpl_model(const SbplParams& s, double t, double log10_nu)
 {
     if (!s.valid) {
@@ -82,13 +83,17 @@ __device__ inline double sbpl_model(const SbplParams& s, double t, double log10_
         return nan("");
     }
     double log_ratio = log(ratio);
-    double inner = 0.5 * (1.0 + exp(log_ratio * s.inv_d));   // 0.5 * (1 + ratio^(1/D))
-    if (!isfinite(inner) || inner <= 0.0) {
+    // log_inner = ln(0.5 * (1 + ratio^(1/D))), as a log-sum-exp: ratio^(1/D)
+    // itself overflows for a sharp break (logd near -3) once ratio > 2, while
+    // the model stays finite. Same form as `ln_half_one_plus_exp` in src/lib.rs.
+    double x = log_ratio * s.inv_d;
+    double log_inner = -0.69314718055994530942 + fmax(x, 0.0) + log1p(exp(-fabs(x)));
+    if (!isfinite(log_inner)) {
         return nan("");
     }
     // 10^loga * (nu/1e15)^beta * ratio^alpha1 * inner^((alpha2-alpha1)*D)
     double amplitude = exp10(s.loga + s.beta * log10_nu);
-    double result = amplitude * exp(log_ratio * s.alpha1) * exp(s.k * log(inner));
+    double result = amplitude * exp(log_ratio * s.alpha1) * exp(s.k * log_inner);
     return isfinite(result) ? result : nan("");
 }
 

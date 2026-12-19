@@ -379,22 +379,65 @@ fn sbpl_cost_gradient_matches_finite_differences() {
     points.push(inside);
 
     for p in points {
-        let (c, grad) = cost.eval_with_grad(&p);
-        assert!(c < 1e10, "test point {p:?} is invalid");
-        let scale = grad.iter().fold(0.0f64, |m, g| m.max(g.abs()));
-        for d in 0..N_PARAMS {
-            let h = 1e-6 * (prep.upper[d] - prep.lower[d]);
-            let (mut hi, mut lo) = (p, p);
-            hi[d] += h;
-            lo[d] -= h;
-            let fd = (cost.eval(&hi) - cost.eval(&lo)) / (2.0 * h);
-            assert!(
-                (fd - grad[d]).abs() <= 1e-5 * (grad[d].abs() + 1e-3 * scale),
-                "d{d} at {p:?}: analytic {:e} vs finite difference {fd:e}",
-                grad[d]
-            );
+        assert_gradient_matches_finite_differences(&prep, &cost, &p);
+    }
+}
+
+fn assert_gradient_matches_finite_differences(prep: &PreparedSource, cost: &SbplCost, p: &[f64; N_PARAMS]) {
+    let (c, grad) = cost.eval_with_grad(p);
+    assert!(c < 1e10, "test point {p:?} is invalid");
+    let scale = grad.iter().fold(0.0f64, |m, g| m.max(g.abs()));
+    for d in 0..N_PARAMS {
+        let h = 1e-6 * (prep.upper[d] - prep.lower[d]);
+        let (mut hi, mut lo) = (*p, *p);
+        hi[d] += h;
+        lo[d] -= h;
+        let fd = (cost.eval(&hi) - cost.eval(&lo)) / (2.0 * h);
+        assert!(
+            (fd - grad[d]).abs() <= 1e-5 * (grad[d].abs() + 1e-3 * scale),
+            "d{d} at {p:?}: analytic {:e} vs finite difference {fd:e}",
+            grad[d]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sharp breaks: the break term must not overflow
+// ---------------------------------------------------------------------------
+
+/// With logd = −3 (1/D = 1000), τ^(1/D) overflows f64 once τ > 2. The model
+/// itself is finite there: it is the post-break power law. It used to come
+/// back as NaN, which also made the objective reject the whole region.
+#[test]
+fn sbpl_model_is_finite_well_after_a_sharp_break() {
+    let nu = band_frequency_hz("r").unwrap() / 1e15;
+    let (a1, a2, beta, loga, tb, t0) = (0.0, -1.2, -0.7, 0.0, 1.0, 0.0);
+    for logd in [-3.0, -2.5] {
+        let d = 10f64.powf(logd);
+        for tau in [3.0, 10.0, 1e3, 1e6] {
+            let f = sbpl_model(t0 + tau * tb, nu, a1, a2, beta, logd, loga, tb, t0);
+            // Far past the break: 10^loga · ν^β · τ^α₂ · 0.5^((α₂−α₁)·D),
+            // up to a factor (1 + τ^(−1/D))^((α₂−α₁)·D) that is 1 here.
+            let asymptote = 10f64.powf(loga) * nu.powf(beta) * tau.powf(a2) * 0.5f64.powf((a2 - a1) * d);
+            assert!(f.is_finite(), "logd {logd}, tau {tau}: {f}");
+            assert!(((f - asymptote) / asymptote).abs() < 1e-12, "logd {logd}, tau {tau}: {f} vs {asymptote}");
         }
     }
+}
+
+#[test]
+fn sbpl_cost_is_finite_well_after_a_sharp_break() {
+    let prep = prepared_source(4242);
+    let cost = SbplCost::new(&prep);
+    let mut p = TRUE_PARAMS;
+    p[4] -= prep.max_flux.log10();
+    p[3] = -2.9; // sharp break
+    p[5] = 0.3; // well before the first point (t0 + 0.5), so every τ > 1.6
+    let c = cost.eval(&p);
+    assert!(c < 1e10, "objective rejected a finite model: {c}");
+    let want = reference_chi2(&prep, &p);
+    assert!(((c - want) / want).abs() < 1e-10, "eval {c:e} vs sbpl_model {want:e}");
+    assert_gradient_matches_finite_differences(&prep, &cost, &p);
 }
 
 #[test]
