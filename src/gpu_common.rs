@@ -34,7 +34,8 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
 use crate::{
-    assemble_result, lbfgs_refine, PreparedSource, PsoConfig, SbplCost, SbplResult, N_PARAMS,
+    assemble_result, init_position, init_velocity, lbfgs_refine, PreparedSource, PsoConfig,
+    SbplCost, SbplResult, N_PARAMS,
 };
 
 /// Device-side evaluation of the batch cost function.
@@ -114,7 +115,8 @@ pub(crate) fn batch_pso_restarts<E: BatchCostEvaluator>(
         preps.iter().map(|p| shifted_bounds(p)).collect();
     let bounds_of = |sw: usize| &bounds[sw / swarms_per_source];
 
-    // --- Initialise the swarms (mirrors `pso_search`) -------------------------
+    // --- Initialise the swarms (mirrors `pso_search`, including its
+    // log-uniform tb draw; see `init_position`) ------------------------------
     let mut positions = vec![0.0f64; total * dim];
     let mut velocities = vec![0.0f64; total * dim];
     // Keyed by source content, not by batch index: source 3 of 5 and the same
@@ -134,17 +136,8 @@ pub(crate) fn batch_pso_restarts<E: BatchCostEvaluator>(
         for p in 0..n_particles {
             let base = (sw * n_particles + p) * dim;
             for d in 0..dim {
-                let span = upper[d] - lower[d];
-                positions[base + d] = if span > 0.0 {
-                    rng.random_range(lower[d]..upper[d])
-                } else {
-                    lower[d]
-                };
-                velocities[base + d] = if span > 0.0 {
-                    rng.random_range(-0.1 * span..0.1 * span)
-                } else {
-                    0.0
-                };
+                positions[base + d] = init_position(d, lower[d], upper[d], rng);
+                velocities[base + d] = init_velocity(lower[d], upper[d], rng);
             }
         }
     }
@@ -339,6 +332,11 @@ mod tests {
     /// Two-band SBPL light curve on a JD-scale time axis, with deterministic
     /// multiplicative noise.
     fn synthetic(seed: u64, tb: f64, t0: f64) -> PreparedSource {
+        synthetic_with(seed, tb, t0, &PsoConfig::default())
+    }
+
+    /// [`synthetic`], prepared with an explicit config.
+    fn synthetic_with(seed: u64, tb: f64, t0: f64, config: &PsoConfig) -> PreparedSource {
         let mut state = seed;
         let mut noise = || {
             state = state
@@ -359,7 +357,7 @@ mod tests {
             }
             bands.insert(name.to_string(), bd);
         }
-        match prepare_source(&bands, &PsoConfig::default()) {
+        match prepare_source(&bands, config) {
             Preparation::Ready(p) => p,
             other => panic!("synthetic source not fittable: {other:?}"),
         }
@@ -415,6 +413,46 @@ mod tests {
                 assert_eq!(
                     together[s * seeds.len() + r], alone[s],
                     "source {s}, restart {r}: side-by-side swarm diverged"
+                );
+            }
+        }
+    }
+
+    /// A `t0_min` baked into a source's bounds holds through the whole GPU
+    /// driver (PSO in shifted time, polish in absolute time), whatever the
+    /// config handed to `batch_fit` says.
+    #[test]
+    fn batch_fit_respects_each_sources_t0_min() {
+        let specs = [(1, 12.0, 2_458_200.0), (2, 30.0, 2_458_310.0), (3, 5.0, 2_458_005.0)];
+        // Onset limits just before each source's true t0, so the bound bites.
+        let owned: Vec<PreparedSource> = specs
+            .iter()
+            .map(|&(seed, tb, t0)| {
+                let cfg = PsoConfig { t0_min: Some(t0 - 0.2), ..PsoConfig::default() };
+                synthetic_with(seed, tb, t0, &cfg)
+            })
+            .collect();
+        for (prep, &(_, _, t0)) in owned.iter().zip(&specs) {
+            assert_eq!(prep.lower[6], t0 - 0.2);
+        }
+        let preps: Vec<&PreparedSource> = owned.iter().collect();
+        let dispatches = Cell::new(0);
+        for seed in 0..5 {
+            // batch_fit reads only effort and seed; the bound is in the preps.
+            let config = PsoConfig { seed, t0_min: None, ..config() };
+            let fitted = batch_fit(
+                |n| Ok(CpuEvaluator::new(&preps, n, &dispatches)),
+                &preps,
+                &config,
+            )
+            .unwrap();
+            for (r, prep) in fitted.iter().zip(&preps) {
+                let t0 = r.t0.unwrap();
+                assert!(
+                    t0 >= prep.lower[6] && t0 <= prep.upper[6],
+                    "seed {seed}: t0 {t0} outside [{}, {}]",
+                    prep.lower[6],
+                    prep.upper[6]
                 );
             }
         }

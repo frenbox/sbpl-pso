@@ -6,15 +6,21 @@
 //!
 //! There is no Metal equivalent here because Metal only builds on macOS; the
 //! two backends share `gpu_common`, so what these tests pin down (batch
-//! independence, CPU agreement, absolute-time round-trip) holds for both.
+//! independence, CPU agreement, absolute-time round-trip, per-source t0_min)
+//! holds for both. The kernel-specific ones (`gpu_pso_cost_matches_cpu_objective`)
+//! cover CUDA only.
 
 #![cfg(feature = "cuda")]
 
+mod common;
+
 use std::collections::HashMap;
 
+use common::{boom_config, Afterglow};
 use sbpl_pso::gpu::{GpuBatchData, GpuContext, SourceData, Stream};
 use sbpl_pso::{
-    fit_prepared, prepare_source, sbpl_model, BandData, Preparation, PsoConfig, SbplResult,
+    fit_prepared, prepare_source, sbpl_model, BandData, Preparation, PsoConfig, SbplCost,
+    SbplResult,
 };
 
 const C_ANGSTROM_PER_SEC: f64 = 2.997_924_58e18;
@@ -231,4 +237,142 @@ fn median(mut v: Vec<f64>) -> f64 {
     assert!(!v.is_empty());
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
+}
+
+// ---------------------------------------------------------------------------
+// Replayed afterglow alerts: t0_min and fit reliability on the GPU path
+// ---------------------------------------------------------------------------
+
+/// Every alert of the first `n_lc` synthetic afterglows, each prepared with
+/// its own last non-detection as `t0_min` (when `bounded`). Returns the
+/// sources and each one's (non-detection, first, last) times.
+fn afterglow_batch(n_lc: u64, bounded: bool) -> (Vec<SourceData>, Vec<(f64, f64, f64)>) {
+    let mut sources = Vec::new();
+    let mut times = Vec::new();
+    for lc_seed in 0..n_lc {
+        let lc = Afterglow::new(lc_seed);
+        for (i, alert) in lc.alerts().into_iter().enumerate() {
+            let config = PsoConfig { t0_min: bounded.then_some(lc.t_nondet), ..boom_config() };
+            match prepare_source(&alert.bands, &config) {
+                Preparation::Ready(prepared) => sources.push(SourceData {
+                    name: format!("afterglow_{lc_seed}_{i}"),
+                    prepared,
+                }),
+                other => panic!("alert not fittable: {other:?}"),
+            }
+            times.push((lc.t_nondet, alert.t_first, alert.t_last));
+        }
+    }
+    (sources, times)
+}
+
+/// Each source's `t0_min` is honoured, with many sources sharing one batch
+/// and one `batch_fit` config.
+#[test]
+fn gpu_fitted_t0_respects_each_sources_t0_min() {
+    let (sources, times) = afterglow_batch(3, true);
+    let stream = Stream::new_on_device(0).expect("create CUDA stream");
+    let gpu = GpuContext::new(0, stream.as_ptr()).expect("init GPU 0");
+    let batch = GpuBatchData::new(&gpu, &sources).expect("upload batch");
+    for seed in 0..5 {
+        let config = PsoConfig { seed, ..boom_config() };
+        let results = gpu.batch_fit(&batch, &config).expect("batch fit");
+        for (r, &(t_nd, t_first, _)) in results.iter().zip(&times) {
+            let t0 = r.t0.unwrap();
+            assert!(
+                t0 >= t_nd && t0 <= t_first,
+                "seed {seed}: t0 {t0} outside [{t_nd}, {t_first}]"
+            );
+        }
+    }
+}
+
+/// Without `t0_min`, the GPU path keeps the old bounds.
+#[test]
+fn gpu_bounds_are_unchanged_without_t0_min() {
+    let (sources, times) = afterglow_batch(3, false);
+    let results = fit_on_gpu(&sources, &boom_config());
+    for ((r, s), &(_, t_first, t_last)) in results.iter().zip(&sources).zip(&times) {
+        let floor = t_first - 2.0 * (t_last - t_first);
+        assert_eq!(s.prepared.lower[6], floor);
+        let t0 = r.t0.unwrap();
+        assert!(t0 >= floor && t0 <= t_first, "t0 {t0} outside [{floor}, {t_first}]");
+    }
+}
+
+/// The GPU counterpart of `afterglow_alerts_rarely_collapse` in
+/// tests/test_afterglow_alerts.rs. Before the change, the CUDA path gave
+/// 26% catastrophic fits on these alerts (worst alert 41%); after it, 0.02%.
+#[test]
+fn gpu_afterglow_alerts_rarely_collapse() {
+    let (sources, times) = afterglow_batch(4, true);
+    let stream = Stream::new_on_device(0).expect("create CUDA stream");
+    let gpu = GpuContext::new(0, stream.as_ptr()).expect("init GPU 0");
+    let batch = GpuBatchData::new(&gpu, &sources).expect("upload batch");
+
+    let n_seeds = 30;
+    let mut chi2 = vec![Vec::new(); sources.len()];
+    let mut plateau = 0;
+    for seed in 0..n_seeds {
+        let config = PsoConfig { seed: 1000 + seed, ..boom_config() };
+        for (c, r) in gpu.batch_fit(&batch, &config).unwrap().iter().enumerate() {
+            chi2[c].push(r.reduced_chi2.unwrap());
+            if r.tb.unwrap() > times[c].2 - r.t0.unwrap() {
+                plateau += 1;
+            }
+        }
+    }
+    let (mut n, mut cat, mut poor) = (0, 0, 0);
+    for fits in &chi2 {
+        // Floored at 1: short alerts can be fitted to chi2/N << 1.
+        let reference = fits.iter().cloned().fold(f64::INFINITY, f64::min).max(1.0);
+        n += fits.len();
+        cat += fits.iter().filter(|&&c| c > 10.0 * reference).count();
+        poor += fits.iter().filter(|&&c| c > 1.5 * reference).count();
+    }
+    let pct = |k: usize| 100.0 * k as f64 / n as f64;
+    eprintln!(
+        "{n} GPU fits: catastrophic {:.2}%, poor {:.2}%, break after last point {plateau}",
+        pct(cat),
+        pct(poor)
+    );
+    assert!(pct(cat) <= 1.0, "catastrophic {:.2}%", pct(cat));
+    assert!(pct(poor) <= 2.0, "poor {:.2}%", pct(poor));
+}
+
+/// The kernel and the CPU objective agree on the cost of the PSO's best
+/// particle. These alerts are best fitted by a sharp break before the first
+/// point, so the swarm spends its time where the break term used to overflow.
+#[test]
+fn gpu_pso_cost_matches_cpu_objective() {
+    let (sources, _) = afterglow_batch(4, true);
+    let stream = Stream::new_on_device(0).expect("create CUDA stream");
+    let gpu = GpuContext::new(0, stream.as_ptr()).expect("init GPU 0");
+    let batch = GpuBatchData::new(&gpu, &sources).expect("upload batch");
+
+    let mut sharp = 0;
+    for seed in 0..3 {
+        let config = PsoConfig { seed, ..boom_config() };
+        let pso = gpu.batch_pso(&batch, &config, seed).unwrap();
+        for ((params, gpu_cost), s) in pso.iter().zip(&sources) {
+            let cpu_cost = SbplCost::new(&s.prepared).eval(params);
+            assert!(*gpu_cost < 1e10, "{}: PSO found no valid particle", s.name);
+            // Not tighter: the kernel scored t0 in t − t_ref space, and
+            // shifting it back to a JD can move it by an ulp (~5e-10 d), which
+            // moves chi2 by ~1e-9. A transcription error (a lost ln 2, an
+            // overflow sentinel) shows up at 1e-3 or as 1e10.
+            assert!(
+                ((gpu_cost - cpu_cost) / cpu_cost).abs() < 1e-6,
+                "{}: kernel cost {gpu_cost:e} vs CPU {cpu_cost:e} at {params:?}",
+                s.name
+            );
+            // ln(τ_max) / D beyond f64's exp range: the old form's overflow.
+            let tau_max = s.prepared.times.iter().map(|t| (t - params[6]) / params[5]).fold(0.0, f64::max);
+            if tau_max.ln() * 10f64.powf(-params[3]) > 709.0 {
+                sharp += 1;
+            }
+        }
+    }
+    eprintln!("{sharp} of {} best particles are in the old overflow region", 3 * sources.len());
+    assert!(sharp > 0, "test no longer exercises the sharp-break region");
 }

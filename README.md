@@ -11,6 +11,10 @@ F(t, ν) = 10^loga · (ν/1e15)^β · τ^α₁ · [0.5·(1 + τ^(1/D))]^((α₂�
 where `τ = (t−t₀)/tb`, `D = 10^logd`.  All bands with a known effective
 frequency (g, r, i, z, u, ZTF/LSST variants) are fit simultaneously.
 
+The break term is evaluated in log space, as `(α₂−α₁)·D·[ln 0.5 + logaddexp(0, ln τ / D)]`.
+That keeps a sharp break (logd near −3) finite long after the break, where
+`τ^(1/D)` alone would overflow.
+
 ## Backends
 
 | Backend | Feature flag | Requirement | What it accelerates |
@@ -54,6 +58,17 @@ Fits a ZTF photometry CSV and returns:
 | `n_obs` | int | Total observations used |
 | `n_bands` | int | Number of bands used |
 
+Keyword arguments (all optional):
+
+| Keyword | Default | Meaning |
+|---------|---------|---------|
+| `n_particles`, `n_iters`, `n_restarts` | 30, 200, 3 | PSO effort |
+| `seed` | 1234 | RNG seed; a fit is deterministic for a given seed |
+| `alpha1_min`, `alpha1_max` | −10, 10 | Bounds on α₁ (0 as the minimum forces a rise before the break) |
+| `alpha2_min`, `alpha2_max` | −10, 10 | Bounds on α₂ (0 as the maximum forces a decline after the break) |
+| `tb_lower`, `tb_upper` | `None` | Override the t_b search range (days) |
+| `t0_min` | `None` | Earliest allowed onset, on the CSV's time axis, e.g. the last non-detection. See [Search bounds](#search-bounds-and-initialisation) |
+
 ### `sbpl_pso.fit_gpu(csv_paths, **kwargs) → list[dict]`
 
 *Requires a `cuda` or `metal` build.* Fits many light curves in **one** GPU
@@ -61,6 +76,9 @@ batch and returns a list of `fit()`-shaped dicts, one per input path, in input
 order. Accepts the same tuning and bound keywords as `fit()`. A path that fails
 to load or has too little data gets `{"error": "..."}` in its slot, so the
 output always lines up with the input.
+
+`t0_min` takes one float for every path (for example, replayed alerts of one
+transient), or a list with one float or `None` per path.
 
 Batching is the whole point — one call with 500 light curves is far faster than
 500 calls with one, because a single kernel launch scores every source's swarm.
@@ -97,6 +115,72 @@ res    = sbpl_pso.fit("ZTF17aabuqoz.csv")
 t      = np.linspace(2458000, 2458200, 500)
 flux_r = sbpl_pso.eval_sbpl(res["params"], t.tolist(), "r")
 ```
+
+## Search bounds and initialisation
+
+The PSO searches a box. Most of it is fixed. The `tb` and `t0` ranges are
+derived from the data: `t_min` is the first observation and `span` is the
+time from the first to the last one.
+
+| Parameter | Lower | Upper |
+|-----------|-------|-------|
+| `alpha1`, `alpha2` | `alpha*_min` | `alpha*_max` |
+| `beta` | −5 | 5 |
+| `logd` | −3 | 0 |
+| `loga` (normalised) | −10 | 10 |
+| `tb` | `tb_lower`, else max(0.01·span, 0.01 d) | `tb_upper`, else min(max(10·span, 500 d), 10 000 d) |
+| `t0` | t_min − 2·span, raised to `t0_min` if given | t_min |
+
+**`t0_min`** is an absolute time, usually the last non-detection before the
+first detection. It is clamped into [t_min − 2·span, t_min − ε], with ε a
+millionth of the span. So it can only tighten the default bound, and a bad
+value (NaN, or a time after the first detection) cannot empty the range.
+In Rust it is `PsoConfig::t0_min`. Like every bound, it is fixed by
+`prepare_source` and stored in the `PreparedSource`. To fit a GPU batch,
+prepare each source with its own `t0_min`. `batch_fit` takes only the
+effort and the seed from its config.
+
+```rust
+let config = PsoConfig {
+    alpha1_min: 0.0,
+    alpha2_max: 0.0,
+    t0_min: Some(last_nondetection_jd),
+    ..Default::default()
+};
+```
+
+**Initialisation.** Particles start uniformly in every parameter except `tb`,
+which starts log-uniformly: `exp(uniform(ln lo, ln hi))`. The default `tb`
+range spans more than four decades. For a ten-day light curve, a uniform start
+puts ~95% of particles with the break after the last point. With
+`alpha1_min = 0`, the model there is a constant flux per band, the gradients in
+α₂, logd, tb and t0 vanish, and every restart can settle on that plateau.
+Starting velocities and the swarm dynamics are unchanged.
+
+**Measured effect.** The test is replayed alerts of a synthetic GRB afterglow:
+a power-law decline from an onset just after a known non-detection, in g and r,
+7–16 points per alert. Each alert is fitted with α₁ ≥ 0, α₂ ≤ 0 and the default
+effort, over 84 alerts × 200 seeds (CPU) or × 300 seeds (CUDA). Each fit is
+compared with the best χ²/N found for that alert, floored at 1: alerts of 7–10
+points can be fitted to χ²/N ≪ 1.
+
+| | Catastrophic (>10× best) | Worst alert | Poor (>1.5× best) | Worst alert |
+|-|-------------------------:|------------:|------------------:|------------:|
+| Before (CPU / CUDA) | 25.6% / 26.2% | 40.5% / 40.7% | 33.0% / 33.5% | 50.0% / 45.3% |
+| Log-uniform `tb` + log-space break, no `t0_min` | 0.66% / 0.53% | 3.0% / 3.0% | 1.2% / 1.0% | 7.0% / 4.7% |
+| ... plus `t0_min` = last non-detection | 0.04% / 0.02% | 0.5% / 0.3% | 0.1% / 0.1% | 1.5% / 1.0% |
+
+Each change does part of the job. The bound alone removes onsets before the
+non-detection but leaves the plateau collapses. The log-uniform start alone
+does the reverse. The log-space break term also helps on its own: these light
+curves are best fitted by a sharp break just before the first point, which is
+exactly where the old form overflowed and was rejected. Reproduce the table
+with `cargo test --release --test test_afterglow_alerts -- --ignored --nocapture`.
+
+**What the bound does not do.** With α₁ = 0 and D = 1, `t0` and `tb` are
+degenerate: the model is a power law declining from `t0 − tb`. `t0_min` keeps
+the onset after the non-detection and makes fits far more reliable. It does
+not, on its own, pin down the decline index.
 
 ## Plotting scripts
 
@@ -137,6 +221,12 @@ python scripts/fit_afterglow_parquet.py --max-events 5
 ```bash
 # Unit tests (no data required, ~0.3 s)
 cargo test --release --test test_sbpl -- --nocapture
+cargo test --release --lib
+
+# Replayed afterglow alerts: t0_min and failure rates (~0.5 s)
+cargo test --release --test test_afterglow_alerts -- --nocapture
+# Full failure-rate table, with and without t0_min (~10 s)
+cargo test --release --test test_afterglow_alerts -- --ignored --nocapture
 
 # Dataset quality / chi² distribution
 # Set SBPL_DATA_DIR or use default ../lc_fitting_comparison/data/photometry
@@ -233,7 +323,8 @@ n_restarts=3`, RTX 5080 vs 24-thread Ryzen CPU:
 Fit quality is equivalent — the GPU matches or beats the CPU's χ² on 333 of 483
 sources and the median is marginally better.
 
-These numbers predate the analytic-gradient polish and side-by-side restarts.
+These numbers predate the analytic-gradient polish, the side-by-side restarts
+and the log-uniform `tb` initialisation.
 In them the CPU polish accounted for about 19 s of the 20.1 s CUDA wall time;
 in a CPU-side replica of the pipeline the polish now takes about 1 s, and the
 CPU-only fit about 7.4 s. Re-run `gpu-batch-bench --cpu-compare` to refresh the
@@ -315,7 +406,9 @@ sbpl-pso/
 │   ├── fit_afterglow_parquet.py
 │   └── fit_at2017gfo_sbpl.py
 └── tests/
+    ├── common/mod.rs         # synthetic afterglow alerts, BOOM-style config
     ├── test_sbpl.rs
+    ├── test_afterglow_alerts.rs
     ├── test_gpu.rs           # --features cuda
     └── bench_datasets.rs
 ```

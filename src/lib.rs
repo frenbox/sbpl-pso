@@ -11,7 +11,12 @@
 //!   loga_phys = loga_fit + log10(max_flux) − 15·β
 //!
 //! Optimisation: deterministic multi-restart PSO for global exploration,
-//! followed by L-BFGS polishing from the best PSO solution.
+//! followed by L-BFGS polishing from the best PSO solution. Particles start
+//! uniformly within the search bounds, except t_b, which starts log-uniformly
+//! (see [`PsoConfig`] for the bounds, including the optional `t0_min`).
+//!
+//! The break term is evaluated in log space, so a sharp break (logd near −3)
+//! stays finite long after the break.
 
 use std::collections::HashMap;
 use std::f64::consts::LN_10;
@@ -209,8 +214,33 @@ impl BandData {
 // SBPL model
 // ---------------------------------------------------------------------------
 
+/// `ln(0.5·(1 + eˣ))`, the log of the SBPL break term with `x = ln(τ)/D`.
+///
+/// Written as a log-sum-exp so that it cannot overflow. Evaluated directly,
+/// `eˣ = τ^(1/D)` exceeds f64 for a sharp break (logd near −3, so 1/D ≈ 1000)
+/// once τ > 2, even though the model itself is perfectly finite there.
+/// Infinite for `x = +∞` and NaN for NaN, so callers can reject those.
+#[inline]
+fn ln_half_one_plus_exp(x: f64) -> f64 {
+    -std::f64::consts::LN_2 + x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// `eˣ / (1 + eˣ)`, without overflow for large `|x|`.
+#[inline]
+fn logistic(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
 /// Evaluate SBPL flux at a single (t, nu_scaled) point.
 /// `nu_scaled` = ν / 1e15 Hz.  Returns 0.0 before t0, NAN on domain errors.
+///
+/// The break term `[0.5·(1 + τ^(1/D))]^((α₂−α₁)·D)` is evaluated in log space,
+/// so sharp breaks (logd near −3) stay finite well after the break.
 pub fn sbpl_model(
     t: f64,
     nu_scaled: f64,
@@ -236,11 +266,11 @@ pub fn sbpl_model(
     let d = 10f64.powf(logd);
     let term1 = nu_scaled.powf(beta);
     let term2 = ratio.powf(alpha1);
-    let inner = 0.5 * (1.0 + ratio.powf(1.0 / d));
-    if !inner.is_finite() || inner <= 0.0 {
+    let ln_inner = ln_half_one_plus_exp(ratio.ln() / d);
+    if !ln_inner.is_finite() {
         return f64::NAN;
     }
-    let term3 = inner.powf((alpha2 - alpha1) * d);
+    let term3 = ((alpha2 - alpha1) * d * ln_inner).exp();
     let result = 10f64.powf(loga) * term1 * term2 * term3;
     if result.is_finite() { result } else { f64::NAN }
 }
@@ -269,7 +299,8 @@ pub struct SbplObs {
 /// than once per point, `ln(nu)` once per observation, and the flux is a
 /// single `exp` of a sum of logs. That is four transcendentals per point
 /// instead of six `powf`, and it leaves behind the logs that the analytic
-/// gradient in [`Self::eval_with_grad`] needs. Values agree with
+/// gradient in [`Self::eval_with_grad`] needs. The break term uses the same
+/// overflow-free log-sum-exp as [`sbpl_model`]. Values agree with
 /// [`sbpl_model`] to rounding.
 #[derive(Clone, Debug)]
 pub struct SbplCost {
@@ -344,12 +375,11 @@ impl SbplCost {
                 return FAIL;
             }
             let ln_ratio = ratio.ln();
-            let q = (ln_ratio * inv_d).exp(); // ratio^(1/D)
-            let inner = 0.5 * (1.0 + q);
-            if !inner.is_finite() || inner <= 0.0 {
+            let x = ln_ratio * inv_d; // ln(ratio^(1/D))
+            let ln_inner = ln_half_one_plus_exp(x);
+            if !ln_inner.is_finite() {
                 return FAIL;
             }
-            let ln_inner = inner.ln();
             // ln F = ln(10^loga) + beta·ln(nu) + alpha1·ln(ratio) + k·ln(inner)
             let model = (ln_amp + beta * ln_nu + alpha1 * ln_ratio + k * ln_inner).exp();
             if !model.is_finite() {
@@ -361,8 +391,8 @@ impl SbplCost {
             if GRAD {
                 // d chi2 / d p = (d chi2 / d ln F) · (d ln F / d p), per point.
                 let w = -2.0 * residual * model / err_sq;
-                // s = q / (1 + q) = D · d ln(inner) / d ln(ratio)
-                let s = 0.5 * q / inner;
+                // s = q / (1 + q) with q = ratio^(1/D); s = D · d ln(inner) / d ln(ratio)
+                let s = logistic(x);
                 let dlnf_dln_ratio = alpha1 + (alpha2 - alpha1) * s;
                 grad[0] += w * (ln_ratio - d * ln_inner);
                 grad[1] += w * d * ln_inner;
@@ -441,6 +471,56 @@ impl Gradient for ScaledCost<'_> {
 // PSO (deterministic multi-restart)
 // ---------------------------------------------------------------------------
 
+/// Index of `tb` in every parameter vector (see [`PARAM_NAMES`]).
+const TB: usize = 5;
+
+/// Starting position of a PSO particle along parameter `d`, drawn from
+/// `[lo, hi]`. Shared by the CPU swarm ([`pso_search`]) and the GPU swarms
+/// (`gpu_common`).
+///
+/// Every parameter is drawn uniformly except `tb`, which is drawn
+/// log-uniformly: `exp(uniform(ln lo, ln hi))`. The default `tb` range runs
+/// from 1% of the observation span to at least 500 d. For a light curve
+/// spanning ten days or so, drawing `tb` uniformly would start ~95% of
+/// particles with the break after the last observation. With α₁ = 0 the model
+/// is then a constant flux per band, and the gradients in α₂, logd, tb and t0
+/// vanish. Every restart can settle on that plateau (χ²/N tens of times the
+/// best fit, zero spread across restarts). Log-uniform draws spread the swarm
+/// evenly over the break *timescale* instead.
+///
+/// The search bounds, the starting velocities ([`init_velocity`]) and the PSO
+/// dynamics are the same for every parameter. Giving `tb` log-scaled starting
+/// velocities as well made no measurable difference.
+///
+/// Falls back to a uniform draw if `lo <= 0` (a user `tb_lower` override),
+/// and returns `lo` for an empty or degenerate range.
+pub(crate) fn init_position<R: Rng + ?Sized>(d: usize, lo: f64, hi: f64, rng: &mut R) -> f64 {
+    // False for an empty range and for NaN bounds alike.
+    let has_range = hi > lo;
+    if !has_range {
+        return lo;
+    }
+    if d == TB && lo > 0.0 {
+        let (ln_lo, ln_hi) = (lo.ln(), hi.ln());
+        if ln_hi > ln_lo {
+            // exp() can round a hair past either end of the range.
+            return rng.random_range(ln_lo..ln_hi).exp().clamp(lo, hi);
+        }
+    }
+    rng.random_range(lo..hi)
+}
+
+/// Starting velocity of a PSO particle along a parameter with range
+/// `[lo, hi]`: uniform within ±10% of the range, or 0 for an empty one.
+pub(crate) fn init_velocity<R: Rng + ?Sized>(lo: f64, hi: f64, rng: &mut R) -> f64 {
+    let has_range = hi > lo;
+    if !has_range {
+        return 0.0;
+    }
+    let span = hi - lo;
+    rng.random_range(-0.1 * span..0.1 * span)
+}
+
 fn pso_search(
     problem: &SbplCost,
     lower: &[f64],
@@ -450,16 +530,13 @@ fn pso_search(
     rng: &mut rand::rngs::SmallRng,
 ) -> (Vec<f64>, f64) {
     let n_dim = lower.len();
-    let span: Vec<f64> = lower.iter().zip(upper).map(|(&lo, &hi)| hi - lo).collect();
 
     let mut pos: Vec<Vec<f64>> = (0..n_particles)
-        .map(|_| {
-            lower.iter().zip(upper).map(|(&lo, &hi)| rng.random_range(lo..hi)).collect()
-        })
+        .map(|_| (0..n_dim).map(|d| init_position(d, lower[d], upper[d], rng)).collect())
         .collect();
 
     let mut vel: Vec<Vec<f64>> = (0..n_particles)
-        .map(|_| span.iter().map(|&s| rng.random_range(-0.1 * s..0.1 * s)).collect())
+        .map(|_| (0..n_dim).map(|d| init_velocity(lower[d], upper[d], rng)).collect())
         .collect();
 
     let mut pbest_pos = pos.clone();
@@ -576,10 +653,18 @@ pub fn lbfgs_refine(
 ///
 /// These two together constrain the break to be at the light-curve **peak**,
 /// which is the physical interpretation for off-axis GRB afterglows.
+/// With α₁ = 0 and D = 1, t₀ and t_b are degenerate: the model is then a
+/// power law declining from t₀ − t_b. A `t0_min` bound makes such fits far
+/// more reliable, but it cannot pin down the decline index on its own.
 ///
 /// `tb_lower` / `tb_upper` override the automatic data-driven t_b search bounds.
 /// Useful when the real break timescale is known to fall outside the default
 /// 1%–1000% of the observation span (e.g. a very early peak at < 1% of the span).
+///
+/// `t0_min` is an earliest allowed onset, typically the last non-detection
+/// before the first detection. It can only tighten the default t₀ bound.
+///
+/// Build configs with `..Default::default()` so that new fields stay optional.
 #[derive(Debug, Clone)]
 pub struct PsoConfig {
     pub n_restarts: usize,
@@ -598,6 +683,20 @@ pub struct PsoConfig {
     pub tb_lower: Option<f64>,
     /// Override the upper bound for t_b (days).  `None` → use 10× data span (capped at 10 000 d).
     pub tb_upper: Option<f64>,
+    /// Earliest allowed onset t₀, as an absolute time on the same axis as the
+    /// observations (e.g. the JD of the last non-detection before the first
+    /// detection). `None` keeps the default lower bound of t_min − 2·span.
+    ///
+    /// The value is clamped into [t_min − 2·span, t_min − ε], where ε is a
+    /// tiny fraction of the span. As a result it can only tighten the default
+    /// bound, and a bad input such as a "non-detection" after the first
+    /// detection cannot invert the bounds.
+    ///
+    /// Like every bound, it is applied in [`prepare_source`] and stored in the
+    /// [`PreparedSource`]. To fit a GPU batch, prepare each source with its own
+    /// `t0_min`. `batch_fit` reads only the PSO effort and the seed from its
+    /// config.
+    pub t0_min: Option<f64>,
 }
 
 impl Default for PsoConfig {
@@ -613,6 +712,7 @@ impl Default for PsoConfig {
             alpha2_max:  10.0,
             tb_lower: None,
             tb_upper: None,
+            t0_min: None,
         }
     }
 }
@@ -748,6 +848,10 @@ pub enum Preparation {
 
 /// Flatten and normalise a band map, and derive the PSO search bounds.
 ///
+/// Every bound is fixed here, including the t₀ lower bound from
+/// [`PsoConfig::t0_min`], and stored in the returned [`PreparedSource`]. The
+/// CPU and GPU optimisers read their bounds from there.
+///
 /// Split out of [`fit_sbpl`] so that the GPU backends can pack many sources
 /// into one device batch without duplicating the preprocessing rules.
 pub fn prepare_source(
@@ -832,7 +936,16 @@ pub fn prepare_source(
     //
     // t0 (absolute onset time) must be before the first observation; allow
     // it to go back by two observation spans so early-breaking sources like
-    // kilonovae are handled correctly.
+    // kilonovae are handled correctly. A caller-supplied `t0_min` (the last
+    // non-detection) can only tighten that, and is kept strictly below t_min
+    // so the bounds never invert. ε is relative to the span but at least a few
+    // ulps of t_min, so `t_min − ε` stays distinct from t_min on a JD axis.
+    let t0_floor = t_min - 2.0 * duration;
+    let t0_eps = (1e-6 * duration).max(4.0 * f64::EPSILON * t_min.abs());
+    // f64::max ignores NaN, so a NaN t0_min falls back to the default.
+    let t0_lower = config
+        .t0_min
+        .map_or(t0_floor, |m| m.max(t0_floor).min(t_min - t0_eps));
     let tb_lower = config.tb_lower.unwrap_or_else(|| (0.01f64 * duration).max(0.01));
     // Cap at least 500 days so sources with a break well beyond the
     // observation window (e.g. off-axis GRB afterglows peaking at ~150 d)
@@ -846,7 +959,7 @@ pub fn prepare_source(
         -3.0,               // logd
         -10.0,              // loga (normalised)
         tb_lower,           // tb — break timescale (days)
-        t_min - 2.0 * duration, // t0 — onset, may precede data by 2× span
+        t0_lower,           // t0 — onset: 2× span before the data, or t0_min
     ];
     let upper = [
         config.alpha1_max,  // alpha1 (default +10)
@@ -1034,6 +1147,66 @@ pub fn find_csv_files(dir: &str) -> Vec<String> {
     paths
 }
 
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+
+    const N: usize = 20_000;
+
+    fn draws(d: usize, lo: f64, hi: f64) -> Vec<f64> {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(7);
+        (0..N).map(|_| init_position(d, lo, hi, &mut rng)).collect()
+    }
+
+    fn fraction_below(xs: &[f64], t: f64) -> f64 {
+        xs.iter().filter(|&&x| x < t).count() as f64 / xs.len() as f64
+    }
+
+    /// The default tb range of a 10-day light curve. Drawn uniformly, ~94% of
+    /// particles would start with the break more than 30 d after t0, i.e.
+    /// after the last point for any t0 in range. Log-uniformly, about a third.
+    #[test]
+    fn tb_is_drawn_log_uniformly() {
+        let (lo, hi) = (0.1, 500.0);
+        let xs = draws(TB, lo, hi);
+        assert!(xs.iter().all(|&x| (lo..=hi).contains(&x)));
+        // Half the mass below the geometric mid-point, as for any log-uniform.
+        let below_mid = fraction_below(&xs, (lo * hi).sqrt());
+        assert!((below_mid - 0.5).abs() < 0.02, "{below_mid}");
+        let expected = (30.0f64 / lo).ln() / (hi / lo).ln(); // 0.67
+        let below_30 = fraction_below(&xs, 30.0);
+        assert!((below_30 - expected).abs() < 0.02, "{below_30} vs {expected}");
+    }
+
+    #[test]
+    fn other_parameters_are_drawn_uniformly() {
+        for d in (0..N_PARAMS).filter(|&d| d != TB) {
+            let xs = draws(d, 1.0, 501.0);
+            assert!(xs.iter().all(|&x| (1.0..=501.0).contains(&x)));
+            let below_mid = fraction_below(&xs, 251.0);
+            assert!((below_mid - 0.5).abs() < 0.02, "d{d}: {below_mid}");
+        }
+    }
+
+    /// A user `tb_lower` of 0 or below has no logarithm: fall back to uniform.
+    #[test]
+    fn tb_with_non_positive_lower_bound_is_uniform() {
+        let xs = draws(TB, 0.0, 100.0);
+        assert!(xs.iter().all(|&x| (0.0..=100.0).contains(&x)));
+        assert!((fraction_below(&xs, 50.0) - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn empty_ranges_start_at_the_bound_and_at_rest() {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(7);
+        for d in 0..N_PARAMS {
+            assert_eq!(init_position(d, 3.0, 3.0, &mut rng), 3.0);
+            assert_eq!(init_velocity(3.0, 3.0, &mut rng), 0.0);
+        }
+        assert!(init_position(TB, f64::NAN, 1.0, &mut rng).is_nan());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PyO3 Python bindings
 // ---------------------------------------------------------------------------
@@ -1054,14 +1227,20 @@ mod python_bindings {
     ///   reduced_chi2 – float or None
     ///   n_obs        – int
     ///   n_bands      – int
+    ///
+    /// `t0_min` is the earliest allowed onset time, on the CSV's time axis
+    /// (e.g. the JD of the last non-detection). It can only tighten the
+    /// default t0 bound of t_min − 2·span, and is clamped below the first
+    /// observation. `None` (the default) leaves the bound unchanged.
     #[pyfunction]
     #[pyo3(signature = (
         csv_path,
         n_particles=30, n_iters=200, n_restarts=3, seed=1234,
         alpha1_min=-10.0f64, alpha1_max=10.0f64,
         alpha2_min=-10.0f64, alpha2_max=10.0f64,
-        tb_lower=None, tb_upper=None,
+        tb_lower=None, tb_upper=None, t0_min=None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn fit(
         csv_path: &str,
         n_particles: usize,
@@ -1074,6 +1253,7 @@ mod python_bindings {
         alpha2_max: f64,
         tb_lower: Option<f64>,
         tb_upper: Option<f64>,
+        t0_min: Option<f64>,
     ) -> PyResult<PyObject> {
         let obs = load_csv(csv_path)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
@@ -1081,7 +1261,7 @@ mod python_bindings {
         let config = PsoConfig {
             n_particles, n_iters, n_restarts, seed,
             alpha1_min, alpha1_max, alpha2_min, alpha2_max,
-            tb_lower, tb_upper,
+            tb_lower, tb_upper, t0_min,
         };
 
         let result = fit_sbpl(&bands, &config)
@@ -1145,6 +1325,10 @@ mod python_bindings {
     /// has too little data yields `{"error": "..."}` in its slot instead, so
     /// the output always lines up with the input.
     ///
+    /// `t0_min` may be `None`, one float applied to every path (for example,
+    /// replayed alerts of one transient), or a sequence with one float or
+    /// `None` per path.
+    ///
     /// The backend is chosen at compile time:
     ///   * `--features cuda`  → NVIDIA GPUs
     ///   * `--features metal` → Apple Silicon GPUs (M1–M5)
@@ -1160,7 +1344,7 @@ mod python_bindings {
         n_particles=30, n_iters=200, n_restarts=3, seed=1234,
         alpha1_min=-10.0f64, alpha1_max=10.0f64,
         alpha2_min=-10.0f64, alpha2_max=10.0f64,
-        tb_lower=None, tb_upper=None,
+        tb_lower=None, tb_upper=None, t0_min=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn fit_gpu(
@@ -1175,6 +1359,7 @@ mod python_bindings {
         alpha2_max: f64,
         tb_lower: Option<f64>,
         tb_upper: Option<f64>,
+        t0_min: Option<&Bound<'_, pyo3::types::PyAny>>,
     ) -> PyResult<PyObject> {
         // Both backends expose the same types and methods.
         #[cfg(feature = "cuda")]
@@ -1190,10 +1375,31 @@ mod python_bindings {
             csv_paths.extract::<Vec<String>>()?
         };
 
+        // One t0_min per path: a scalar applies to every path (e.g. replayed
+        // alerts of one transient), a sequence gives each path its own.
+        let t0_mins: Vec<Option<f64>> = match t0_min {
+            None => vec![None; paths.len()],
+            Some(v) if v.is_none() => vec![None; paths.len()],
+            Some(v) => match v.extract::<f64>() {
+                Ok(x) => vec![Some(x); paths.len()],
+                Err(_) => {
+                    let per_path: Vec<Option<f64>> = v.extract()?;
+                    if per_path.len() != paths.len() {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "t0_min has {} entries but there are {} paths",
+                            per_path.len(),
+                            paths.len()
+                        )));
+                    }
+                    per_path
+                }
+            },
+        };
+
         let config = PsoConfig {
             n_particles, n_iters, n_restarts, seed,
             alpha1_min, alpha1_max, alpha2_min, alpha2_max,
-            tb_lower, tb_upper,
+            tb_lower, tb_upper, t0_min: None,
         };
 
         // Preprocess on the host, keeping each source's original index so
@@ -1202,7 +1408,7 @@ mod python_bindings {
         let mut sources = Vec::new();
         let mut slots: Vec<Result<usize, String>> = Vec::with_capacity(paths.len());
         let mut raw_obs: Vec<Option<Vec<Obs>>> = Vec::with_capacity(paths.len());
-        for path in &paths {
+        for (path, &t0_min) in paths.iter().zip(&t0_mins) {
             let obs = match load_csv(path) {
                 Ok(o) => o,
                 Err(e) => {
@@ -1212,7 +1418,10 @@ mod python_bindings {
                 }
             };
             let bands = obs_to_band_map(&obs);
-            match prepare_source(&bands, &config) {
+            // Bounds are fixed here, per source; batch_fit below reads only
+            // the PSO effort and seed from `config`.
+            let source_config = PsoConfig { t0_min, ..config.clone() };
+            match prepare_source(&bands, &source_config) {
                 Preparation::Ready(prepared) => {
                     let name = std::path::Path::new(path)
                         .file_stem()
